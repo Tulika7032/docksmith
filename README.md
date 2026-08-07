@@ -1,155 +1,219 @@
-# Docksmith (Python implementation)
+# Docksmith
 
-A from-scratch, Docker-like build and runtime system: content-addressed
-layers, a deterministic build cache, and a real container runtime built
-directly on Linux namespace/chroot syscalls (no Docker, runc, or containerd
-anywhere in the dependency chain).
+A lightweight Docker-inspired container runtime and image builder implemented entirely in Python. Docksmith builds and runs Linux containers from scratch using content-addressed image layers, deterministic build caching, and Linux namespaces without relying on Docker, containerd, runc, or any external container runtime.
 
-This is an independent implementation of the Docksmith spec — different
-language, different module layout, and a different isolation strategy than
-a Go/cobra reference implementation. It talks to the kernel directly via
-`ctypes` rather than shelling out to `unshare`/`chroot` binaries.
+---
 
-## Requirements
+## Features
 
-- **Linux**, with unprivileged user namespaces enabled (default on modern
-  kernels, including WSL2/Ubuntu). On macOS/Windows, run this inside a
-  Linux VM — WSL2 works.
-- Python 3.10+, standard library only (no third-party dependencies).
+- Build container images from a custom **Docksmithfile**
+- Content-addressed immutable image layers
+- Deterministic layer caching with cache hit/miss detection
+- Local image store and image management
+- Linux namespace and `chroot` based container isolation
+- Offline image builds after one-time base image import
+- Docker-inspired CLI (`build`, `run`, `images`, `rmi`, `import-base`)
 
-## Install
+---
+
+## Supported Instructions
+
+Docksmith currently supports the following build instructions:
+
+- `FROM`
+- `WORKDIR`
+- `ENV`
+- `COPY`
+- `RUN`
+- `CMD`
+
+---
+
+## Architecture
+
+```
+                  Docksmith CLI
+                         │
+                         ▼
+                    CLI Parser
+                         │
+          ┌──────────────┴──────────────┐
+          ▼                             ▼
+     Build Engine                  Container Runner
+          │                             │
+          ▼                             ▼
+    Docksmithfile Parser         Image Manifest
+          │                             │
+          ▼                             ▼
+     Layer Cache                  Layer Assembly
+          │                             │
+          └──────────────┬──────────────┘
+                         ▼
+                 Linux Namespace Runtime
+```
+
+---
+
+## Installation
+
+### Requirements
+
+- Linux / WSL2
+- Python 3.10+
+
+Clone the repository:
+
+```bash
+git clone https://github.com/<username>/docksmith.git
+cd docksmith
+```
+
+Install:
 
 ```bash
 pip install -e .
 ```
 
-This registers a `docksmith` command (see `pyproject.toml`'s
-`[project.scripts]`). You can also run it without installing via
-`python3 -m dsmith <command>`.
-
-## One-time setup (the only step that touches the network)
+or
 
 ```bash
-python3 scripts/fetch_alpine_base.py
+python -m pip install -e .
 ```
 
-This downloads the Alpine mini-rootfs once and registers it as
-`alpine:3.19` in `~/.docksmith/`. Every `docksmith build` and
-`docksmith run` after this works fully offline — the build engine and
-runtime never make a network call.
+---
 
-## Try the sample app
+## Import Base Image
+
+The project requires a Linux root filesystem.
+
+Run once:
 
 ```bash
-cd sample-app
-docksmith build -t myapp:latest .      # cold build: all steps [CACHE MISS]
-docksmith build -t myapp:latest .      # warm build: all steps [CACHE HIT]
-docksmith images
-docksmith run myapp:latest
-docksmith run -e GREETING=Howdy myapp:latest
-docksmith rmi myapp:latest
+python scripts/fetch_alpine_base.py
 ```
 
-## Architecture
+This downloads the Alpine Mini RootFS and registers it as a local base image.
 
-```
-dsmith/
-  paths.py       state directory layout (~/.docksmith/{images,layers,cache})
-  hashing.py     sha256 helpers
-  dockfile.py    Docksmithfile lexer/parser -> Instruction objects
-  tarpack.py     deterministic tar packing/extraction + directory snapshot/diff
-  manifest.py    image manifest model, canonical-JSON digest, load/save/list/delete
-  cache.py       cache key computation + on-disk cache index
-  isolate.py     Linux namespace/chroot isolation (the one primitive used by
-                 both `RUN` during build and `docksmith run`)
-  engine.py      build orchestration: walks instructions, drives the cache,
-                 produces layers, writes the manifest
-  runner.py      `docksmith run`: assembles an image's layers and execs it
-  baseimport.py  registers a local rootfs tarball as a base image (offline)
-  cli.py         argparse-based command dispatch
-```
+Subsequent builds run completely offline.
 
-No daemon, no client/server split — `docksmith` is a single CLI process per
-the spec, matching `~/.docksmith/` as the only persistent state.
+---
 
-### Isolation strategy (`isolate.py`)
-
-Both `RUN` (during build) and `docksmith run` call the same function,
-`run_isolated(rootfs, cmd, env, workdir)`. It:
-
-1. `fork()`s a child.
-2. The child calls `unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWUTS)`
-   directly via `ctypes` (no `unshare(1)` binary involved).
-3. Writes `/proc/self/uid_map` and `/proc/self/gid_map` so the calling user
-   appears as root *inside* the new user namespace — this is the standard
-   unprivileged-container trick, and it's what grants permission to
-   `chroot`/mount inside the new mount namespace without needing real root
-   on the host.
-4. Forks again — `CLONE_NEWPID` only affects a process's *future*
-   children, so the grandchild is the one that lands as PID 1 of the new
-   PID namespace.
-5. The grandchild makes the mount tree private (`MS_REC | MS_PRIVATE`),
-   `chroot()`s into the assembled image root, mounts a fresh `/proc`, and
-   `execvpe()`s the target command.
-6. Exit codes are propagated back up through both forks to the caller.
-
-A file written by a process running under this isolation never touches the
-host filesystem — verified in this repo's own test run by writing to
-`/tmp/<marker>` from inside a container and confirming it's absent on the
-host afterward.
-
-### Build cache (`cache.py` + `engine.py`)
-
-Before every `COPY`/`RUN`, a key is computed from: the previous
-layer-producing step's output digest (or the base image's manifest digest
-for the first one), the instruction's exact text, the current `WORKDIR`,
-the current accumulated `ENV` state (sorted, so ordering doesn't affect the
-key), and — for `COPY` — the sha256 of each source file in sorted path
-order. A hit reuses the stored layer (and re-extracts it into the build
-root so later steps see the same filesystem a real re-execution would have
-produced); a miss executes the step, packs the resulting delta into a new
-layer, and cascades all subsequent steps to misses.
-
-### Reproducibility (`tarpack.py`)
-
-Layer tars are built with sorted entry order and zeroed
-mtime/uid/gid/uname/gname, so identical inputs always produce byte-identical
-tars — and therefore identical digests, which is what makes the cache
-reliable across separate `docksmith build` invocations. Confirmed in
-testing: a cold build and a subsequent warm (all-cache-hit) build of the
-same context produce the exact same manifest digest.
-
-### What's simplified vs. a production tool
-
-- `chroot()` + a private mount namespace is used for filesystem isolation,
-  rather than `pivot_root` with the old root unmounted. This satisfies the
-  spec's isolation demo (a file written in the container is provably absent
-  on the host) but is not resistant to a privileged-inside-namespace escape
-  in the way `pivot_root` is — acceptable given networking, resource
-  limits, and multi-tenant hardening are explicitly out of scope.
-- `COPY`'s glob support handles `*` and `**` via `Path.glob`/`rglob`
-  against the build context; it does not implement full `.dockerignore`-style
-  exclude patterns.
-- Base image import expects a plain rootfs tarball (e.g. Alpine's
-  official mini-rootfs) rather than parsing OCI/Docker registry manifests —
-  simpler, and it keeps the one network-touching script small enough to
-  audit at a glance.
-
-## CLI reference
-
-| Command | Behavior |
-|---|---|
-| `docksmith build -t name:tag <context>` | Build from `<context>/Docksmithfile` |
-| `docksmith build ... --no-cache` | Skip cache lookups/writes for this build |
-| `docksmith images` | List images: Name, Tag, ID (12-char digest prefix), Created |
-| `docksmith rmi name:tag` | Delete an image's manifest and layer files |
-| `docksmith run name:tag [cmd...]` | Run a container in the foreground |
-| `docksmith run -e KEY=VALUE ...` | Override/add an env var (repeatable) |
-| `docksmith import-base <rootfs.tar> -t name:tag` | Register a local rootfs as a base image |
-
-## Verifying the isolation guarantee yourself
+## Build an Image
 
 ```bash
-docksmith run myapp:latest /bin/sh -c 'echo leaked > /tmp/marker.txt'
-ls /tmp/marker.txt   # -> No such file or directory, on the host
+python -m dsmith build -t sample:latest sample-app
 ```
+
+Example output:
+
+```
+Step 1/8 : FROM alpine:3.19
+Step 6/8 : COPY src /app [CACHE MISS]
+Step 7/8 : RUN ... [CACHE MISS]
+Successfully built sample:latest
+```
+
+Rebuilding the same image demonstrates deterministic layer caching:
+
+```
+Step 6/8 : COPY src /app [CACHE HIT]
+Step 7/8 : RUN ... [CACHE HIT]
+```
+
+---
+
+## Run a Container
+
+```bash
+python -m dsmith run sample:latest
+```
+
+Output:
+
+```
+=== DocksmithSample v1.0.0 ===
+
+Hello, World!
+Working directory: /app
+Filesystem root: isolated from host
+```
+
+---
+
+## CLI Commands
+
+| Command | Description |
+|----------|-------------|
+| `build` | Build an image from a Docksmithfile |
+| `run` | Run a container |
+| `images` | List stored images |
+| `rmi` | Remove an image |
+| `import-base` | Import a Linux root filesystem |
+
+---
+
+## How Docksmith Works
+
+### Image Build Pipeline
+
+```
+Docksmithfile
+      │
+      ▼
+Parse Instructions
+      │
+      ▼
+Load Base Image
+      │
+      ▼
+Execute Instructions
+      │
+      ▼
+Generate Layers
+      │
+      ▼
+Store Manifest
+      │
+      ▼
+Image Ready
+```
+
+---
+
+### Layer Cache
+
+Each `COPY` and `RUN` instruction generates a deterministic cache key based on:
+
+- Previous layer digest
+- Instruction text
+- Source file hashes
+- Working directory
+- Environment variables
+
+When the same instruction is encountered again, Docksmith reuses the existing layer instead of rebuilding it.
+
+---
+
+### Container Runtime
+
+When running a container, Docksmith:
+
+1. Reads the image manifest
+2. Reconstructs the filesystem from image layers
+3. Creates Linux namespaces
+4. Performs `chroot()` isolation
+5. Mounts `/proc`
+6. Executes the container's entry command
+
+---
+
+## Technologies
+
+- Python
+- Linux Namespaces
+- `chroot`
+- `ctypes`
+- SHA-256
+- Tar archives
+- argparse
+
